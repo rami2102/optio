@@ -86,7 +86,9 @@ export async function activityRoutes(rawApp: FastifyInstance) {
     },
     async (req, reply) => {
       const { days, type, userId, resourceType, limit, offset } = req.query;
-      const since = new Date(Date.now() - days * 86_400_000);
+      // ISO string (not Date object) so postgres-js binds it as a text parameter
+      // and Postgres auto-casts it to timestamptz in the comparisons.
+      const since = new Date(Date.now() - days * 86_400_000).toISOString();
 
       try {
         // Each event source is a parameterized sql fragment; filter values
@@ -131,10 +133,10 @@ export async function activityRoutes(rawApp: FastifyInstance) {
               te.user_id,
               u.display_name AS user_display_name,
               u.avatar_url AS user_avatar_url,
-              'task:' || COALESCE(te.from_state, 'new') || '→' || te.to_state AS action,
+              'task:' || COALESCE(te.from_state::text, 'new') || '→' || te.to_state::text AS action,
               'task' AS resource_type,
               te.task_id::text AS resource_id,
-              'Task transitioned to ' || te.to_state || ' via ' || te.trigger AS summary,
+              'Task transitioned to ' || te.to_state::text || ' via ' || te.trigger AS summary,
               jsonb_build_object('fromState', te.from_state, 'toState', te.to_state, 'trigger', te.trigger) AS details
             FROM task_events te
             LEFT JOIN users u ON te.user_id = u.id

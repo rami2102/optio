@@ -142,12 +142,22 @@ function parseBearer(header: string | undefined): string | undefined {
 }
 
 async function authPlugin(app: FastifyInstance) {
-  // Refuse to start if the dev-only auth bypass is enabled in production.
-  // OPTIO_AUTH_DISABLED leaves every route unauthenticated and must never
-  // reach a production deploy.
-  if (isAuthDisabled() && process.env.NODE_ENV === "production") {
+  // Refuse to start if the dev-only auth bypass is enabled in production
+  // unless the operator has explicitly acknowledged it. OPTIO_AUTH_DISABLED
+  // leaves every route unauthenticated and must never reach a real
+  // production deploy by accident. The Helm chart sets NODE_ENV=production
+  // for every install (including local kind clusters), so a separate
+  // explicit ack is required to opt out — mirroring the values.local.yaml
+  // override path used for local dev.
+  if (
+    isAuthDisabled() &&
+    process.env.NODE_ENV === "production" &&
+    process.env.OPTIO_AUTH_DISABLED_ACK !== "true"
+  ) {
     throw new Error(
-      "OPTIO_AUTH_DISABLED=true is not permitted when NODE_ENV=production — refusing to start",
+      "OPTIO_AUTH_DISABLED=true with NODE_ENV=production — refusing to start. " +
+        "If this is intentional (e.g. a local kind cluster), set " +
+        "OPTIO_AUTH_DISABLED_ACK=true to acknowledge.",
     );
   }
 
