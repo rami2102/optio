@@ -168,11 +168,24 @@ describe("POST /api/jobs/:id/triggers", () => {
 
   it("creates a webhook trigger with path", async () => {
     mockGetWorkflowReturns(mockWorkflow);
+    const secret = "a".repeat(32);
     mockCreateTrigger.mockResolvedValue({
       ...mockTriggerData,
       type: "webhook",
-      config: { path: "/hooks/deploy" },
+      config: { path: "/hooks/deploy", secret },
     });
+
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/jobs/wf-1/triggers",
+      payload: { type: "webhook", config: { path: "/hooks/deploy", secret } },
+    });
+
+    expect(res.statusCode).toBe(201);
+  });
+
+  it("rejects webhook trigger without secret", async () => {
+    mockGetWorkflowReturns(mockWorkflow);
 
     const res = await app.inject({
       method: "POST",
@@ -180,7 +193,21 @@ describe("POST /api/jobs/:id/triggers", () => {
       payload: { type: "webhook", config: { path: "/hooks/deploy" } },
     });
 
-    expect(res.statusCode).toBe(201);
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error).toContain("secret");
+  });
+
+  it("rejects webhook trigger with too-short secret", async () => {
+    mockGetWorkflowReturns(mockWorkflow);
+
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/jobs/wf-1/triggers",
+      payload: { type: "webhook", config: { path: "/hooks/deploy", secret: "short" } },
+    });
+
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error).toContain("secret");
   });
 
   it("passes paramMapping when provided", async () => {
@@ -275,7 +302,10 @@ describe("POST /api/jobs/:id/triggers", () => {
     const res = await app.inject({
       method: "POST",
       url: "/api/jobs/wf-1/triggers",
-      payload: { type: "webhook", config: { path: "/hooks/deploy" } },
+      payload: {
+        type: "webhook",
+        config: { path: "/hooks/deploy", secret: "a".repeat(32) },
+      },
     });
 
     expect(res.statusCode).toBe(409);
@@ -420,14 +450,14 @@ describe("PATCH /api/jobs/:id/triggers/:triggerId", () => {
     mockGetTrigger.mockResolvedValue({
       ...mockTriggerData,
       type: "webhook",
-      config: { path: "/hooks/deploy" },
+      config: { path: "/hooks/deploy", secret: "a".repeat(32) },
     });
     mockUpdateTrigger.mockRejectedValue(new Error("duplicate_webhook_path"));
 
     const res = await app.inject({
       method: "PATCH",
       url: "/api/jobs/wf-1/triggers/trig-1",
-      payload: { config: { path: "/hooks/other" } },
+      payload: { config: { path: "/hooks/other", secret: "a".repeat(32) } },
     });
 
     expect(res.statusCode).toBe(409);

@@ -57,3 +57,30 @@ export function cursorPaginationEnvelope<T extends z.ZodTypeAny>(itemsKey: strin
 
 /** Empty 204 response body. */
 export const EmptyResponseSchema = z.object({}).describe("Empty response");
+
+/**
+ * Validated git branch name.
+ *
+ * Constrains inputs that flow into shell-executed `git` commands in agent
+ * pods (e.g. `git checkout`, `git worktree add origin/<branch>`). Git itself
+ * forbids many of these patterns, and the remainder prevent shell breakout
+ * when the value is interpolated into a `bash -c` string.
+ *
+ * Allowed: alphanumerics, `.`, `_`, `-`, `/`.
+ * Rejected: leading `-` (flag-like), leading/trailing `.` or `/`, `..`,
+ * `//`, `.lock` suffix, any shell metacharacter.
+ */
+export const GitBranchSchema = z
+  .string()
+  .min(1)
+  .max(255)
+  .regex(/^[A-Za-z0-9._/-]+$/, "Branch name may only contain letters, digits, '.', '_', '-', '/'")
+  .refine((v) => !v.startsWith("-"), "Branch name cannot start with '-'")
+  .refine((v) => !v.startsWith("."), "Branch name cannot start with '.'")
+  .refine((v) => !v.startsWith("/"), "Branch name cannot start with '/'")
+  .refine((v) => !v.endsWith("."), "Branch name cannot end with '.'")
+  .refine((v) => !v.endsWith("/"), "Branch name cannot end with '/'")
+  .refine((v) => !v.endsWith(".lock"), "Branch name cannot end with '.lock'")
+  .refine((v) => !v.includes(".."), "Branch name cannot contain '..'")
+  .refine((v) => !v.includes("//"), "Branch name cannot contain '//'")
+  .describe("Git branch name");

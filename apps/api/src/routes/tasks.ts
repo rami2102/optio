@@ -13,7 +13,7 @@ import { db } from "../db/client.js";
 import { tasks } from "../db/schema.js";
 import { requireRole } from "../plugins/auth.js";
 import { logAction } from "../services/optio-action-service.js";
-import { ErrorResponseSchema, IdParamsSchema } from "../schemas/common.js";
+import { ErrorResponseSchema, GitBranchSchema, IdParamsSchema } from "../schemas/common.js";
 import {
   TaskSchema,
   EnrichedTaskSchema,
@@ -104,10 +104,7 @@ const createTaskSchema = z
     maxRetries: z.number().int().min(0).max(10).optional(),
     // Repo-task / repo-blueprint fields
     repoUrl: z.string().url().optional().describe("Repository URL (required for repo kinds)"),
-    repoBranch: z
-      .string()
-      .regex(/^[a-zA-Z0-9._/-]+$/, "Invalid branch name")
-      .optional(),
+    repoBranch: GitBranchSchema.optional(),
     priority: z.number().int().min(1).max(1000).optional(),
     // Repo-task-only fields
     ticketSource: z.string().optional(),

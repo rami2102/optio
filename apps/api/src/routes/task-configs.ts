@@ -3,7 +3,7 @@ import type { ZodTypeProvider } from "fastify-type-provider-zod";
 import { z } from "zod";
 import * as taskConfigService from "../services/task-config-service.js";
 import { logAction } from "../services/optio-action-service.js";
-import { ErrorResponseSchema, IdParamsSchema } from "../schemas/common.js";
+import { ErrorResponseSchema, GitBranchSchema, IdParamsSchema } from "../schemas/common.js";
 
 const flexibleTimestamp = z.union([z.date(), z.string()]);
 
@@ -39,7 +39,7 @@ const createTaskConfigSchema = z.object({
   prompt: z.string().min(1).describe("Default prompt for the spawned task"),
   promptTemplateId: z.string().uuid().optional(),
   repoUrl: z.string().min(1),
-  repoBranch: z.string().optional(),
+  repoBranch: GitBranchSchema.optional(),
   agentType: z.string().optional(),
   maxRetries: z.number().int().min(0).optional(),
   priority: z.number().int().optional(),
@@ -53,7 +53,7 @@ const updateTaskConfigSchema = z.object({
   prompt: z.string().min(1).optional(),
   promptTemplateId: z.string().uuid().nullable().optional(),
   repoUrl: z.string().min(1).optional(),
-  repoBranch: z.string().optional(),
+  repoBranch: GitBranchSchema.optional(),
   agentType: z.string().nullable().optional(),
   maxRetries: z.number().int().min(0).optional(),
   priority: z.number().int().optional(),

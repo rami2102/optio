@@ -196,14 +196,12 @@ describe("POST /api/hooks/:webhookPath", () => {
     expect(res.json().error).toContain("Invalid signature");
   });
 
-  it("skips HMAC verification when no secret is configured", async () => {
+  it("rejects requests when trigger has no secret configured", async () => {
     const triggerNoSecret = {
       ...TRIGGER,
       config: { webhookPath: "open-hook" },
     };
     mockGetWebhookTriggerByPath.mockResolvedValue(triggerNoSecret);
-    mockGetWorkflow.mockResolvedValue(WORKFLOW);
-    mockCreateWorkflowRun.mockResolvedValue({ id: "run-2", state: "queued" });
 
     const res = await app.inject({
       method: "POST",
@@ -211,8 +209,30 @@ describe("POST /api/hooks/:webhookPath", () => {
       payload: { ref: "main" },
     });
 
+    expect(res.statusCode).toBe(401);
+    expect(res.json().error).toContain("secret");
+    expect(mockCreateWorkflowRun).not.toHaveBeenCalled();
+  });
+
+  it("accepts signature with the optional 'sha256=' prefix", async () => {
+    mockGetWebhookTriggerByPath.mockResolvedValue(TRIGGER);
+    mockGetWorkflow.mockResolvedValue(WORKFLOW);
+    mockCreateWorkflowRun.mockResolvedValue({ id: "run-pref", state: "queued" });
+
+    const body = JSON.stringify({ ref: "main" });
+    const sig = "sha256=" + hmacSign(body, "test-secret");
+
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/hooks/my-hook",
+      headers: {
+        "content-type": "application/json",
+        "x-optio-signature": sig,
+      },
+      payload: body,
+    });
+
     expect(res.statusCode).toBe(202);
-    expect(res.json().runId).toBe("run-2");
   });
 
   it("applies param mapping from JSON path expressions", async () => {

@@ -105,19 +105,32 @@ export async function hookRoutes(rawApp: FastifyInstance) {
       const config = trigger.config as Record<string, unknown> | null;
       const secret = config?.secret as string | undefined;
 
-      if (secret) {
-        const rawBody = typeof req.body === "string" ? req.body : JSON.stringify(req.body);
-        const signature = req.headers["x-optio-signature"] as string | undefined;
+      // Fail closed: webhook triggers must always carry a secret. Triggers
+      // that predate this requirement are rejected until an admin adds one.
+      if (!secret) {
+        logger.warn(
+          { webhookPath, triggerId: trigger.id },
+          "Webhook trigger has no secret configured — rejecting",
+        );
+        return reply.status(401).send({ error: "Webhook trigger is not configured with a secret" });
+      }
 
-        if (!signature) {
-          return reply
-            .status(401)
-            .send({ error: "Missing X-Optio-Signature header — signature required" });
-        }
+      const rawBody = typeof req.body === "string" ? req.body : JSON.stringify(req.body);
+      const signatureHeader = req.headers["x-optio-signature"] as string | undefined;
 
-        if (!verifyHmac(rawBody, secret, signature)) {
-          return reply.status(401).send({ error: "Invalid signature" });
-        }
+      if (!signatureHeader) {
+        return reply
+          .status(401)
+          .send({ error: "Missing X-Optio-Signature header — signature required" });
+      }
+
+      // Accept both bare hex and the "sha256=<hex>" prefix used by GitHub-style senders.
+      const signature = signatureHeader.startsWith("sha256=")
+        ? signatureHeader.slice("sha256=".length)
+        : signatureHeader;
+
+      if (!verifyHmac(rawBody, secret, signature)) {
+        return reply.status(401).send({ error: "Invalid signature" });
       }
 
       const body = req.body;

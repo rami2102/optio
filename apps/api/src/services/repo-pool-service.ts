@@ -37,6 +37,31 @@ if (Number.isNaN(REPO_INIT_TIMEOUT_MS) || REPO_INIT_TIMEOUT_MS <= 0) {
 }
 
 /**
+ * Apply a Kubernetes manifest via `kubectl apply -f -`, passing the manifest
+ * body on stdin. Avoids shell interpolation entirely: kubectl is spawned
+ * directly with a fixed argv, so neither the manifest contents nor the
+ * namespace are ever parsed by a shell.
+ */
+async function kubectlApplyFromStdin(manifest: string, namespace: string): Promise<void> {
+  const { spawn } = await import("node:child_process");
+  await new Promise<void>((resolve, reject) => {
+    const proc = spawn("kubectl", ["apply", "-f", "-", "-n", namespace], {
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stderr = "";
+    proc.stderr.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString();
+    });
+    proc.on("error", reject);
+    proc.on("close", (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(`kubectl apply failed (exit ${code}): ${stderr.trim()}`));
+    });
+    proc.stdin.end(manifest);
+  });
+}
+
+/**
  * Parse a JSON-encoded environment variable, returning `undefined` when unset/empty.
  * Throws a descriptive error (including the variable name and raw value) on malformed JSON
  * so operators can quickly identify typos in values.yaml or Helm overrides.
@@ -289,8 +314,7 @@ spec:
   resources:
     requests:
       storage: 5Gi`;
-      // Use bash -c with heredoc since execFile doesn't support stdin input
-      await execFileAsync("bash", ["-c", `echo '${pvcManifest}' | kubectl apply -f - -n optio`]);
+      await kubectlApplyFromStdin(pvcManifest, "optio");
       pvcReady = true;
       logger.info({ pvcName }, "Created PVC for repo pod home directory");
     }
@@ -1278,14 +1302,7 @@ async function applyRestrictedNetworkPolicy(podName: string): Promise<void> {
     },
   };
 
-  const { execFile } = await import("node:child_process");
-  const { promisify } = await import("node:util");
-  const execFileAsync = promisify(execFile);
-  const manifestJson = JSON.stringify(manifest);
-  await execFileAsync("bash", [
-    "-c",
-    `echo ${JSON.stringify(manifestJson)} | kubectl apply -f - -n ${namespace}`,
-  ]);
+  await kubectlApplyFromStdin(JSON.stringify(manifest), namespace);
   logger.info({ policyName, podName }, "Applied restricted egress NetworkPolicy");
 }
 
@@ -1336,14 +1353,7 @@ async function createEnvoyConfigMap(name: string, envoyYaml: string): Promise<vo
     },
   };
 
-  const { execFile } = await import("node:child_process");
-  const { promisify } = await import("node:util");
-  const execFileAsync = promisify(execFile);
-  const manifestJson = JSON.stringify(manifest);
-  await execFileAsync("bash", [
-    "-c",
-    `echo ${JSON.stringify(manifestJson)} | kubectl apply -f - -n ${namespace}`,
-  ]);
+  await kubectlApplyFromStdin(JSON.stringify(manifest), namespace);
   logger.info({ configMapName: name }, "Created Envoy ConfigMap");
 }
 

@@ -1643,7 +1643,7 @@ export function buildAgentCommand(
       let modelFlag = "";
       if (modelName) {
         const ctx = ctxWindow === "1m" ? "[1m]" : "";
-        modelFlag = `--model ${modelName}${ctx}`;
+        modelFlag = `--model ${JSON.stringify(modelName + ctx)}`;
       }
 
       return [
@@ -1675,7 +1675,9 @@ export function buildAgentCommand(
     }
     case "copilot": {
       const modelFlag = env.COPILOT_MODEL ? ` --model ${JSON.stringify(env.COPILOT_MODEL)}` : "";
-      const effortFlag = env.COPILOT_EFFORT ? ` --effort ${env.COPILOT_EFFORT}` : "";
+      const effortFlag = env.COPILOT_EFFORT
+        ? ` --effort ${JSON.stringify(env.COPILOT_EFFORT)}`
+        : "";
       return [
         `echo "[optio] Running GitHub Copilot..."`,
         `copilot --autopilot --yolo --max-autopilot-continues ${maxTurns} \\`,

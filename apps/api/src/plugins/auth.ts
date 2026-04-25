@@ -142,6 +142,15 @@ function parseBearer(header: string | undefined): string | undefined {
 }
 
 async function authPlugin(app: FastifyInstance) {
+  // Refuse to start if the dev-only auth bypass is enabled in production.
+  // OPTIO_AUTH_DISABLED leaves every route unauthenticated and must never
+  // reach a production deploy.
+  if (isAuthDisabled() && process.env.NODE_ENV === "production") {
+    throw new Error(
+      "OPTIO_AUTH_DISABLED=true is not permitted when NODE_ENV=production — refusing to start",
+    );
+  }
+
   app.addHook("preHandler", async (req: FastifyRequest, reply: FastifyReply) => {
     // Auth disabled — allow everything
     if (isAuthDisabled()) return;

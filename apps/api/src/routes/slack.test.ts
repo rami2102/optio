@@ -1,4 +1,5 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { createHmac } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import { buildRouteTestApp } from "../test-utils/build-route-test-app.js";
 
@@ -22,68 +23,87 @@ import { slackRoutes } from "./slack.js";
 
 // ─── Helpers ───
 
+const SLACK_SECRET = "test-slack-signing-secret";
+
 async function buildTestApp(): Promise<FastifyInstance> {
   return buildRouteTestApp(slackRoutes);
 }
 
+function slackSign(rawBody: string, timestamp: number, secret: string = SLACK_SECRET): string {
+  const basestring = `v0:${timestamp}:${rawBody}`;
+  return "v0=" + createHmac("sha256", secret).update(basestring).digest("hex");
+}
+
+function injectSigned(app: FastifyInstance, rawBody: string, contentType = "application/json") {
+  const ts = Math.floor(Date.now() / 1000);
+  return app.inject({
+    method: "POST",
+    url: "/api/webhooks/slack/actions",
+    headers: {
+      "content-type": contentType,
+      "x-slack-request-timestamp": String(ts),
+      "x-slack-signature": slackSign(rawBody, ts),
+    },
+    payload: rawBody,
+  });
+}
+
 describe("POST /api/webhooks/slack/actions", () => {
   let app: FastifyInstance;
+  let prevSecret: string | undefined;
 
   beforeEach(async () => {
     vi.clearAllMocks();
+    prevSecret = process.env.SLACK_SIGNING_SECRET;
+    process.env.SLACK_SIGNING_SECRET = SLACK_SECRET;
     app = await buildTestApp();
+  });
+
+  afterEach(() => {
+    if (prevSecret === undefined) delete process.env.SLACK_SIGNING_SECRET;
+    else process.env.SLACK_SIGNING_SECRET = prevSecret;
   });
 
   it("handles a valid Slack action", async () => {
     mockHandleSlackAction.mockResolvedValue({ text: "Task retried successfully" });
 
-    const res = await app.inject({
-      method: "POST",
-      url: "/api/webhooks/slack/actions",
-      payload: {
-        actions: [{ action_id: "retry_task", value: "task-1" }],
-      },
+    const body = JSON.stringify({
+      actions: [{ action_id: "retry_task", value: "task-1" }],
     });
+    const res = await injectSigned(app, body);
 
     expect(res.statusCode).toBe(200);
     expect(res.json().text).toBe("Task retried successfully");
     expect(res.json().response_type).toBe("ephemeral");
   });
 
-  it("handles Slack form-encoded payload", async () => {
+  it("handles Slack JSON-wrapped payload field", async () => {
     mockHandleSlackAction.mockResolvedValue({ text: "Done" });
 
-    const payload = JSON.stringify({
+    const innerPayload = JSON.stringify({
       actions: [{ action_id: "cancel_task", value: "task-2" }],
     });
-
-    const res = await app.inject({
-      method: "POST",
-      url: "/api/webhooks/slack/actions",
-      payload: { payload },
-    });
+    // The route also accepts `{ payload: "<json string>" }` which Slack uses
+    // when posting form-encoded bodies; here we send it as JSON since the
+    // test harness doesn't register the formbody parser.
+    const body = JSON.stringify({ payload: innerPayload });
+    const res = await injectSigned(app, body);
 
     expect(res.statusCode).toBe(200);
     expect(mockHandleSlackAction).toHaveBeenCalledWith("cancel_task", "task-2");
   });
 
   it("returns 400 when no actions in payload", async () => {
-    const res = await app.inject({
-      method: "POST",
-      url: "/api/webhooks/slack/actions",
-      payload: { data: "no actions" },
-    });
+    const body = JSON.stringify({ data: "no actions" });
+    const res = await injectSigned(app, body);
 
     expect(res.statusCode).toBe(400);
     expect(res.json().error).toBe("No actions in payload");
   });
 
   it("returns 400 when action format is invalid", async () => {
-    const res = await app.inject({
-      method: "POST",
-      url: "/api/webhooks/slack/actions",
-      payload: { actions: [{ invalid: true }] },
-    });
+    const body = JSON.stringify({ actions: [{ invalid: true }] });
+    const res = await injectSigned(app, body);
 
     expect(res.statusCode).toBe(400);
     expect(res.json().error).toBe("Invalid action format");
@@ -92,17 +112,80 @@ describe("POST /api/webhooks/slack/actions", () => {
   it("returns 200 with error message on handler failure", async () => {
     mockHandleSlackAction.mockRejectedValue(new Error("Internal error"));
 
-    const res = await app.inject({
-      method: "POST",
-      url: "/api/webhooks/slack/actions",
-      payload: {
-        actions: [{ action_id: "retry_task", value: "task-1" }],
-      },
+    const body = JSON.stringify({
+      actions: [{ action_id: "retry_task", value: "task-1" }],
     });
+    const res = await injectSigned(app, body);
 
     // Slack expects 200 even on error
     expect(res.statusCode).toBe(200);
     expect(res.json().text).toContain("error");
+  });
+
+  it("returns 401 when SLACK_SIGNING_SECRET is not configured", async () => {
+    delete process.env.SLACK_SIGNING_SECRET;
+    const body = JSON.stringify({
+      actions: [{ action_id: "retry_task", value: "task-1" }],
+    });
+    const res = await injectSigned(app, body);
+
+    expect(res.statusCode).toBe(401);
+    expect(mockHandleSlackAction).not.toHaveBeenCalled();
+  });
+
+  it("returns 401 when signature header is missing", async () => {
+    const body = JSON.stringify({
+      actions: [{ action_id: "retry_task", value: "task-1" }],
+    });
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/webhooks/slack/actions",
+      headers: { "content-type": "application/json" },
+      payload: body,
+    });
+
+    expect(res.statusCode).toBe(401);
+    expect(mockHandleSlackAction).not.toHaveBeenCalled();
+  });
+
+  it("returns 401 when signature is forged with the wrong secret", async () => {
+    const body = JSON.stringify({
+      actions: [{ action_id: "retry_task", value: "task-1" }],
+    });
+    const ts = Math.floor(Date.now() / 1000);
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/webhooks/slack/actions",
+      headers: {
+        "content-type": "application/json",
+        "x-slack-request-timestamp": String(ts),
+        "x-slack-signature": slackSign(body, ts, "wrong-secret"),
+      },
+      payload: body,
+    });
+
+    expect(res.statusCode).toBe(401);
+    expect(mockHandleSlackAction).not.toHaveBeenCalled();
+  });
+
+  it("returns 401 when timestamp is older than 5 minutes", async () => {
+    const body = JSON.stringify({
+      actions: [{ action_id: "retry_task", value: "task-1" }],
+    });
+    const ts = Math.floor(Date.now() / 1000) - 60 * 10; // 10 min old
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/webhooks/slack/actions",
+      headers: {
+        "content-type": "application/json",
+        "x-slack-request-timestamp": String(ts),
+        "x-slack-signature": slackSign(body, ts),
+      },
+      payload: body,
+    });
+
+    expect(res.statusCode).toBe(401);
+    expect(mockHandleSlackAction).not.toHaveBeenCalled();
   });
 });
 

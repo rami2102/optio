@@ -1,11 +1,40 @@
 import type { FastifyInstance } from "fastify";
 import type { ZodTypeProvider } from "fastify-type-provider-zod";
+import { Readable } from "node:stream";
 import { z } from "zod";
 import { TaskState } from "@optio/shared";
 import { isSsrfSafeUrl } from "../utils/ssrf.js";
 import { handleSlackAction, sendSlackNotification } from "../services/slack-service.js";
+import { HmacSha256Verifier } from "../services/crypto/signer.js";
 import { logger } from "../logger.js";
 import { ErrorResponseSchema } from "../schemas/common.js";
+
+/** Maximum age (seconds) for a Slack request before it is rejected as replayed. */
+const SLACK_MAX_AGE_SECONDS = 60 * 5;
+
+/**
+ * Verify a Slack request signature per
+ * https://api.slack.com/authentication/verifying-requests-from-slack.
+ *
+ * Basestring: `v0:<timestamp>:<rawBody>`. Header is `v0=<hex>`. Constant-time
+ * compare via HmacSha256Verifier.
+ */
+async function verifySlackSignature(
+  rawBody: Buffer,
+  timestamp: string,
+  signature: string,
+  secret: string,
+): Promise<boolean> {
+  const prefix = "v0=";
+  if (!signature.startsWith(prefix)) return false;
+  const sigHex = signature.slice(prefix.length);
+  // Hex parsing must yield an even number of digits; reject malformed.
+  if (sigHex.length === 0 || sigHex.length % 2 !== 0) return false;
+  const sigBytes = Buffer.from(sigHex, "hex");
+  const basestring = Buffer.concat([Buffer.from(`v0:${timestamp}:`), rawBody]);
+  const verifier = new HmacSha256Verifier(secret);
+  return verifier.verify(basestring, sigBytes);
+}
 
 const slackTestBodySchema = z
   .object({
@@ -43,25 +72,63 @@ const SlackActionResponseSchema = z
 export async function slackRoutes(rawApp: FastifyInstance) {
   const app = rawApp.withTypeProvider<ZodTypeProvider>();
 
-  app.post(
-    "/api/webhooks/slack/actions",
-    {
-      schema: {
-        hide: true,
-        operationId: "slackWebhookActions",
-        summary: "Slack interactive components receiver",
-        description:
-          "Inbound endpoint for Slack button clicks. Slack POSTs a form-encoded " +
-          "body with a single `payload` field containing JSON. Hidden from the " +
-          "public spec since Slack is the only caller.",
-        tags: ["Repos & Integrations"],
-        response: {
-          200: SlackActionResponseSchema,
-          400: ErrorResponseSchema,
-        },
+  app.post("/api/webhooks/slack/actions", {
+    schema: {
+      hide: true,
+      operationId: "slackWebhookActions",
+      summary: "Slack interactive components receiver",
+      description:
+        "Inbound endpoint for Slack button clicks. Slack POSTs a form-encoded " +
+        "body with a single `payload` field containing JSON. Verified via the " +
+        "Slack v0 signature scheme (HMAC-SHA256 over `v0:<ts>:<rawBody>`). " +
+        "Hidden from the public spec since Slack is the only caller.",
+      tags: ["Repos & Integrations"],
+      response: {
+        200: SlackActionResponseSchema,
+        400: ErrorResponseSchema,
+        401: ErrorResponseSchema,
       },
     },
-    async (req, reply) => {
+    preParsing: async (req, _reply, payload) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of payload) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array));
+      }
+      const rawBody = Buffer.concat(chunks);
+      (req as unknown as { rawBody: Buffer }).rawBody = rawBody;
+      return Readable.from(rawBody);
+    },
+    handler: async (req, reply) => {
+      const signingSecret = process.env.SLACK_SIGNING_SECRET;
+      if (!signingSecret) {
+        logger.error("SLACK_SIGNING_SECRET is not set — rejecting Slack webhook");
+        return reply.status(401).send({ error: "Slack signing secret not configured" });
+      }
+
+      const timestamp = req.headers["x-slack-request-timestamp"] as string | undefined;
+      const signature = req.headers["x-slack-signature"] as string | undefined;
+      if (!timestamp || !signature) {
+        logger.warn("Slack webhook request missing signature headers");
+        return reply.status(401).send({ error: "Missing Slack signature headers" });
+      }
+
+      const ts = Number(timestamp);
+      if (!Number.isFinite(ts)) {
+        return reply.status(401).send({ error: "Invalid Slack request timestamp" });
+      }
+      const ageSeconds = Math.abs(Date.now() / 1000 - ts);
+      if (ageSeconds > SLACK_MAX_AGE_SECONDS) {
+        logger.warn({ ageSeconds }, "Rejecting replayed Slack request");
+        return reply.status(401).send({ error: "Slack request timestamp out of range" });
+      }
+
+      const rawBody =
+        (req as unknown as { rawBody: Buffer | undefined }).rawBody ?? Buffer.alloc(0);
+      if (!(await verifySlackSignature(rawBody, timestamp, signature, signingSecret))) {
+        logger.warn("Slack signature verification failed");
+        return reply.status(401).send({ error: "Invalid Slack signature" });
+      }
+
       try {
         // Slack can send three shapes here: raw JSON string, a form-encoded
         // object with a JSON `payload` field, or plain JSON. The body type
@@ -107,7 +174,7 @@ export async function slackRoutes(rawApp: FastifyInstance) {
         });
       }
     },
-  );
+  });
 
   app.post(
     "/api/slack/test",

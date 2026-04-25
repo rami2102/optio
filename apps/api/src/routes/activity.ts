@@ -1,7 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import type { ZodTypeProvider } from "fastify-type-provider-zod";
 import { z } from "zod";
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 import { db } from "../db/client.js";
 
 const activityQuerySchema = z
@@ -86,18 +86,21 @@ export async function activityRoutes(rawApp: FastifyInstance) {
     },
     async (req, reply) => {
       const { days, type, userId, resourceType, limit, offset } = req.query;
-      const since = new Date(Date.now() - days * 86_400_000).toISOString();
+      const since = new Date(Date.now() - days * 86_400_000);
 
       try {
-        // Build individual CTEs for each event source, applying filters
-        const parts: string[] = [];
+        // Each event source is a parameterized sql fragment; filter values
+        // travel as bound parameters so no user-supplied string is ever
+        // concatenated into SQL text.
+        const parts: SQL[] = [];
         const typeFilters = type ? [type] : ["action", "task_event", "auth_event", "infra_event"];
 
         if (typeFilters.includes("action")) {
-          const actionWhere = [`oa.created_at >= '${since}'`];
-          if (userId) actionWhere.push(`oa.user_id = '${userId}'`);
-          if (resourceType) actionWhere.push(`split_part(oa.action, '.', 1) = '${resourceType}'`);
-          parts.push(`
+          const userClause = userId ? sql` AND oa.user_id = ${userId}` : sql``;
+          const rtClause = resourceType
+            ? sql` AND split_part(oa.action, '.', 1) = ${resourceType}`
+            : sql``;
+          parts.push(sql`
             SELECT
               oa.id::text,
               'action' AS type,
@@ -112,79 +115,71 @@ export async function activityRoutes(rawApp: FastifyInstance) {
               oa.params AS details
             FROM optio_actions oa
             LEFT JOIN users u ON oa.user_id = u.id
-            WHERE ${actionWhere.join(" AND ")}
+            WHERE oa.created_at >= ${since}${userClause}${rtClause}
           `);
         }
 
-        if (typeFilters.includes("task_event")) {
-          const teWhere = [`te.created_at >= '${since}'`];
-          if (userId) teWhere.push(`te.user_id = '${userId}'`);
-          if (resourceType && resourceType !== "task") {
-            // task_events are always about tasks, skip if filtering for other types
-          } else {
-            parts.push(`
-              SELECT
-                te.id::text,
-                'task_event' AS type,
-                te.created_at AS timestamp,
-                te.user_id,
-                u.display_name AS user_display_name,
-                u.avatar_url AS user_avatar_url,
-                'task:' || COALESCE(te.from_state, 'new') || '→' || te.to_state AS action,
-                'task' AS resource_type,
-                te.task_id::text AS resource_id,
-                'Task transitioned to ' || te.to_state || ' via ' || te.trigger AS summary,
-                jsonb_build_object('fromState', te.from_state, 'toState', te.to_state, 'trigger', te.trigger) AS details
-              FROM task_events te
-              LEFT JOIN users u ON te.user_id = u.id
-              WHERE ${teWhere.join(" AND ")}
-            `);
-          }
+        // task_events are always about tasks — only included when the
+        // resourceType filter is unset or explicitly "task".
+        if (typeFilters.includes("task_event") && (!resourceType || resourceType === "task")) {
+          const userClause = userId ? sql` AND te.user_id = ${userId}` : sql``;
+          parts.push(sql`
+            SELECT
+              te.id::text,
+              'task_event' AS type,
+              te.created_at AS timestamp,
+              te.user_id,
+              u.display_name AS user_display_name,
+              u.avatar_url AS user_avatar_url,
+              'task:' || COALESCE(te.from_state, 'new') || '→' || te.to_state AS action,
+              'task' AS resource_type,
+              te.task_id::text AS resource_id,
+              'Task transitioned to ' || te.to_state || ' via ' || te.trigger AS summary,
+              jsonb_build_object('fromState', te.from_state, 'toState', te.to_state, 'trigger', te.trigger) AS details
+            FROM task_events te
+            LEFT JOIN users u ON te.user_id = u.id
+            WHERE te.created_at >= ${since}${userClause}
+          `);
         }
 
-        if (typeFilters.includes("auth_event") && !resourceType) {
-          const aeWhere = [`ae.created_at >= '${since}'`];
-          // auth_events have no userId, skip if filtering by user
-          if (!userId) {
-            parts.push(`
-              SELECT
-                ae.id::text,
-                'auth_event' AS type,
-                ae.created_at AS timestamp,
-                NULL::uuid AS user_id,
-                NULL AS user_display_name,
-                NULL AS user_avatar_url,
-                'auth:' || ae.token_type || '_failed' AS action,
-                'auth' AS resource_type,
-                NULL AS resource_id,
-                ae.token_type || ' auth failed: ' || ae.error_message AS summary,
-                jsonb_build_object('tokenType', ae.token_type, 'error', ae.error_message) AS details
-              FROM auth_events ae
-              WHERE ${aeWhere.join(" AND ")}
-            `);
-          }
+        // auth_events have no user_id and no resource — exclude when either
+        // filter is set.
+        if (typeFilters.includes("auth_event") && !resourceType && !userId) {
+          parts.push(sql`
+            SELECT
+              ae.id::text,
+              'auth_event' AS type,
+              ae.created_at AS timestamp,
+              NULL::uuid AS user_id,
+              NULL AS user_display_name,
+              NULL AS user_avatar_url,
+              'auth:' || ae.token_type || '_failed' AS action,
+              'auth' AS resource_type,
+              NULL AS resource_id,
+              ae.token_type || ' auth failed: ' || ae.error_message AS summary,
+              jsonb_build_object('tokenType', ae.token_type, 'error', ae.error_message) AS details
+            FROM auth_events ae
+            WHERE ae.created_at >= ${since}
+          `);
         }
 
-        if (typeFilters.includes("infra_event") && !resourceType) {
-          const ieWhere = [`phe.created_at >= '${since}'`];
-          if (!userId) {
-            parts.push(`
-              SELECT
-                phe.id::text,
-                'infra_event' AS type,
-                phe.created_at AS timestamp,
-                NULL::uuid AS user_id,
-                NULL AS user_display_name,
-                NULL AS user_avatar_url,
-                'pod:' || phe.event_type AS action,
-                'pod' AS resource_type,
-                phe.repo_pod_id::text AS resource_id,
-                'Pod ' || COALESCE(phe.pod_name, 'unknown') || ' ' || phe.event_type AS summary,
-                jsonb_build_object('eventType', phe.event_type, 'podName', phe.pod_name, 'message', phe.message) AS details
-              FROM pod_health_events phe
-              WHERE ${ieWhere.join(" AND ")}
-            `);
-          }
+        if (typeFilters.includes("infra_event") && !resourceType && !userId) {
+          parts.push(sql`
+            SELECT
+              phe.id::text,
+              'infra_event' AS type,
+              phe.created_at AS timestamp,
+              NULL::uuid AS user_id,
+              NULL AS user_display_name,
+              NULL AS user_avatar_url,
+              'pod:' || phe.event_type AS action,
+              'pod' AS resource_type,
+              phe.repo_pod_id::text AS resource_id,
+              'Pod ' || COALESCE(phe.pod_name, 'unknown') || ' ' || phe.event_type AS summary,
+              jsonb_build_object('eventType', phe.event_type, 'podName', phe.pod_name, 'message', phe.message) AS details
+            FROM pod_health_events phe
+            WHERE phe.created_at >= ${since}
+          `);
         }
 
         if (parts.length === 0) {
@@ -195,27 +190,20 @@ export async function activityRoutes(rawApp: FastifyInstance) {
           });
         }
 
-        const unionQuery = parts.join(" UNION ALL ");
+        const unionQuery = sql.join(parts, sql` UNION ALL `);
 
-        // Get paginated results
         const [rows, countRows, statsRows] = await Promise.all([
-          db.execute(
-            sql.raw(`
+          db.execute(sql`
             SELECT * FROM (${unionQuery}) AS activity
             ORDER BY timestamp DESC
             LIMIT ${limit} OFFSET ${offset}
           `),
-          ),
-          db.execute(
-            sql.raw(`
+          db.execute(sql`
             SELECT count(*)::int AS total FROM (${unionQuery}) AS activity
           `),
-          ),
-          db.execute(
-            sql.raw(`
+          db.execute(sql`
             SELECT type, count(*)::int AS cnt FROM (${unionQuery}) AS activity GROUP BY type
           `),
-          ),
         ]);
 
         const total = (countRows[0] as any)?.total ?? 0;

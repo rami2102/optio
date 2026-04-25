@@ -60,6 +60,8 @@ const TriggerResponseSchema = z
   })
   .describe("Single trigger envelope");
 
+const WEBHOOK_MIN_SECRET_LENGTH = 32;
+
 function validateConfigForType(type: string, config: Record<string, unknown>): string | null {
   if (type === "schedule") {
     if (!config.cronExpression || typeof config.cronExpression !== "string") {
@@ -69,6 +71,13 @@ function validateConfigForType(type: string, config: Record<string, unknown>): s
   if (type === "webhook") {
     if (!config.path || typeof config.path !== "string") {
       return "Webhook triggers require a path in config";
+    }
+    if (
+      !config.secret ||
+      typeof config.secret !== "string" ||
+      config.secret.length < WEBHOOK_MIN_SECRET_LENGTH
+    ) {
+      return `Webhook triggers require a secret of at least ${WEBHOOK_MIN_SECRET_LENGTH} characters in config`;
     }
   }
   return null;
